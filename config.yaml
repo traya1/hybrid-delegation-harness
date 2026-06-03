@@ -1,0 +1,20 @@
+orchestration:
+  vault_path: local-delegation-framework/vault
+  plans_dir: local-delegation-framework/plans
+  max_retries: 3
+  default_token_budget: 75000
+
+agents:
+  dev:
+    model: "<set-your-dev-ollama-model>"
+    temperature: 0.3
+    system_prompt_path: orchestration/prompts/dev.md
+  ux:
+    model: "<set-your-ux-ollama-model>"
+    temperature: 0.5
+    system_prompt_path: orchestration/prompts/ux.md
+
+git:
+  auto_branch: true
+  branch_prefix: "task/"
+  commit_prefix: "feat"

@@ -1,0 +1,478 @@
+"""Task dispatch and dependency resolution."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from orchestration.config import get_agent_config, get_orchestration_config
+from orchestration.context_resolver import ResolutionError, resolve_task_context
+from orchestration.models import PlanStatus, Task, TaskStatus
+from orchestration.task_io import (
+    _find_task_file,
+    load_status,
+    next_pending,
+    reconcile_plan_status,
+    save_status,
+    save_task,
+)
+
+logger = logging.getLogger(__name__)
+
+_RECOVERY_HINT = (
+    "Fix the failure, inspect task artifacts and any working-tree changes, "
+    "then reset the task to pending in both frontmatter and status.json only "
+    "if safe to retry."
+)
+
+# Maps agent role names from task frontmatter to their factory functions.
+def _agent_factories() -> dict[str, Any]:
+    from orchestration.agents.dev_agent import create_dev_agent
+    from orchestration.agents.ux_agent import create_ux_agent
+    return {"dev": create_dev_agent, "ux": create_ux_agent}
+
+
+async def run(
+    config: Mapping[str, Any],
+    plan_id: str,
+    *,
+    stream: bool = False,
+    show_reasoning: bool = False,
+    heartbeat_seconds: float = 15.0,
+) -> None:
+    """Execute the next pending task in the named plan.
+
+    One task per invocation.  The execution path is:
+    1. Load status.json and locate the plan directory.
+    2. Pick the first eligible pending task (dependencies satisfied).
+    3. Transition task to ``in_progress``; persist both status surfaces.
+    4. Resolve wiki-links in the task body.
+    5. Dispatch to the configured Ollama agent.
+    6. Write resolved context and agent output as sibling artifacts.
+    7. Transition task to ``review``; persist both status surfaces.
+
+    If setup or execution fails after the task is selected, a ``.failure.md``
+    sibling artifact is written and the task is moved to ``blocked`` so a
+    later run does not silently skip an interrupted attempt.
+    """
+    orchestration_config = get_orchestration_config(config)
+    plans_dir = Path(orchestration_config["plans_dir"])
+    vault_path = Path(orchestration_config["vault_path"])
+    token_budget: int = int(orchestration_config.get("default_token_budget", 4000))
+
+    plan_dir = plans_dir / plan_id
+    if not plan_dir.is_dir():
+        raise FileNotFoundError(f"Plan directory not found: {plan_dir}")
+
+    status = load_status(plan_dir)
+    tasks_dir = plan_dir / "tasks"
+
+    # Self-heal any drift between task frontmatter and status.json before
+    # picking the next task.  Without this, a crash between save_task() and
+    # save_status() (or vice versa) would leave the plan permanently stuck.
+    status = reconcile_plan_status(plan_dir, status)
+
+    task = next_pending(plan_dir, status)
+    if task is None:
+        _print_no_pending_diagnostics(plan_id, plan_dir, status)
+        return
+
+    print(f"[orchestrator] Picked task {task.id}: {task.title}")
+
+    # --- Locate task file ---------------------------------------------------
+    task_file = _find_task_file(tasks_dir, task.id)
+    if task_file is None:
+        raise FileNotFoundError(
+            f"No task file found for task_id '{task.id}' in {tasks_dir}"
+        )
+
+    # --- Preflight agent configuration before claiming the task ------------
+    agent_role = task.agent
+    factories = _agent_factories()
+    try:
+        agent_config = _validate_agent_setup(config, agent_role, factories)
+    except Exception as exc:
+        failure_path = _block_task_with_failure(
+            task,
+            status,
+            task_file,
+            stage="agent_preflight",
+            exc=exc,
+        )
+        _print_failure_summary(task.id, "agent_preflight", exc, failure_path)
+        return
+
+    # --- Transition: pending -> in_progress ---------------------------------
+    # Write order: task frontmatter first, then status.json.  If the second
+    # write fails, the worst-case drift is "frontmatter ahead" which the
+    # reconcile pass at the next run() invocation can self-heal.
+    task.status = TaskStatus.IN_PROGRESS
+    status.tasks[task.id] = TaskStatus.IN_PROGRESS
+    save_task(task, task_file)
+    save_status(plan_dir, status)
+    print(f"[orchestrator] Task {task.id} -> in_progress")
+
+    # --- Execute claimed task -----------------------------------------------
+    stage = "context_resolution"
+    try:
+        resolved_context, report = resolve_task_context(
+            task_file, vault_path, token_budget
+        )
+
+        stage = "resolved_context_write"
+        stem = task_file.stem
+        resolved_path = tasks_dir / f"{stem}.resolved.md"
+        resolved_path.write_text(resolved_context, encoding="utf-8")
+        print(f"[orchestrator] Resolved context written to {resolved_path.name}")
+        if report.truncation_applied:
+            print(
+                f"  [warn] Budget truncation applied; "
+                f"dropped: {report.omitted_links}"
+            )
+
+        stage = "agent_setup"
+        agent = await factories[agent_role](agent_config)
+        temperature = float(agent_config.get("temperature", 0.3))
+        run_options: dict[str, Any] = {"temperature": temperature}
+        if show_reasoning:
+            run_options["think"] = True
+
+        print(
+            f"[orchestrator] Dispatching to '{agent_role}' agent "
+            f"(model: {agent_config['model']})"
+        )
+
+        stage = "agent_invocation"
+        output_text, trace_content = await _invoke_agent(
+            agent,
+            resolved_context,
+            run_options,
+            agent_role=agent_role,
+            stream=stream,
+            show_reasoning=show_reasoning,
+            heartbeat_seconds=heartbeat_seconds,
+        )
+
+        stage = "output_write"
+        output_path = tasks_dir / f"{stem}.output.md"
+        output_path.write_text(output_text, encoding="utf-8")
+        print(f"[orchestrator] Agent output written to {output_path.name}")
+
+        stage = "trace_write"
+        trace_path = tasks_dir / f"{stem}.trace.md"
+        trace_path.write_text(trace_content, encoding="utf-8")
+        print(f"[orchestrator] Trace written to {trace_path.name}")
+
+        stage = "review_transition"
+        task.status = TaskStatus.REVIEW
+        status.tasks[task.id] = TaskStatus.REVIEW
+        save_task(task, task_file)
+        save_status(plan_dir, status)
+        print(f"[orchestrator] Task {task.id} -> review")
+    except ResolutionError as exc:
+        logger.error("Context resolution failed for task %s: %s", task.id, exc)
+        failure_path = _block_task_with_failure(
+            task,
+            status,
+            task_file,
+            stage="context_resolution",
+            exc=exc,
+        )
+        _print_failure_summary(task.id, "context_resolution", exc, failure_path)
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        failure_path = _block_task_with_failure(
+            task,
+            status,
+            task_file,
+            stage="interrupted",
+            exc=exc,
+        )
+        _print_failure_summary(task.id, "interrupted", exc, failure_path)
+        raise
+    except Exception as exc:
+        failure_path = _block_task_with_failure(
+            task,
+            status,
+            task_file,
+            stage=stage,
+            exc=exc,
+        )
+        _print_failure_summary(task.id, stage, exc, failure_path)
+
+
+def _validate_agent_setup(
+    config: Mapping[str, Any],
+    agent_role: str,
+    factories: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return agent config after checking local setup errors we can diagnose."""
+    if agent_role not in factories:
+        raise ValueError(f"Unknown agent role '{agent_role}'")
+
+    agent_config = get_agent_config(config, agent_role)
+    prompt_path = agent_config.get("system_prompt_path")
+    if prompt_path is None:
+        return agent_config
+
+    resolved_prompt_path = Path(str(prompt_path))
+    if not resolved_prompt_path.is_file():
+        raise FileNotFoundError(
+            f"[{agent_role}] Prompt file not found: {resolved_prompt_path}\n"
+            f"Check the agents.{agent_role}.system_prompt_path value in config.yaml."
+        )
+    try:
+        resolved_prompt_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OSError(
+            f"[{agent_role}] Prompt file is not readable: {resolved_prompt_path}"
+        ) from exc
+
+    return agent_config
+
+
+def _block_task_with_failure(
+    task: Task,
+    status: PlanStatus,
+    task_file: Path,
+    *,
+    stage: str,
+    exc: BaseException,
+) -> Path:
+    """Persist a failure artifact and mark the task blocked on both surfaces."""
+    failure_path = _write_failure_artifact(
+        task_file,
+        task_id=task.id,
+        stage=stage,
+        exc=exc,
+    )
+    task.status = TaskStatus.BLOCKED
+    status.tasks[task.id] = TaskStatus.BLOCKED
+    save_task(task, task_file)
+    save_status(task_file.parent.parent, status)
+    return failure_path
+
+
+def _write_failure_artifact(
+    task_file: Path,
+    *,
+    task_id: str,
+    stage: str,
+    exc: BaseException,
+) -> Path:
+    """Write a durable sibling artifact describing a failed execution attempt."""
+    failure_path = task_file.with_name(f"{task_file.stem}.failure.md")
+    message = str(exc).strip() or "(no message)"
+    recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    content = (
+        "# Task Failure\n\n"
+        f"**Task:** {task_id}\n"
+        f"**Stage:** {stage}\n"
+        f"**Recorded:** {recorded_at}\n\n"
+        "## Error\n\n"
+        f"- Type: `{type(exc).__name__}`\n"
+        "- Message:\n\n"
+        "```text\n"
+        f"{message}\n"
+        "```\n\n"
+        "## Recovery\n\n"
+        f"{_RECOVERY_HINT}\n"
+    )
+    failure_path.write_text(content, encoding="utf-8")
+    return failure_path
+
+
+def _print_failure_summary(
+    task_id: str,
+    stage: str,
+    exc: BaseException,
+    failure_path: Path,
+) -> None:
+    """Print the concise operator-facing summary for a blocked task."""
+    print(f"[orchestrator] Task {task_id} -> blocked ({stage} failure)")
+    print(f"  {type(exc).__name__}: {exc}")
+    print(f"  Failure details written to {failure_path.name}")
+    print(f"  {_RECOVERY_HINT}")
+
+
+def _print_no_pending_diagnostics(
+    plan_id: str,
+    plan_dir: Path,
+    status: PlanStatus,
+) -> None:
+    """Print no-pending status plus stuck-task hints when relevant."""
+    print(f"No pending tasks in plan '{plan_id}'.")
+
+    attention_statuses = {TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS}
+    attention_tasks = [
+        (task_id, task_status)
+        for task_id, task_status in sorted(status.tasks.items())
+        if task_status in attention_statuses
+    ]
+    if not attention_tasks:
+        return
+
+    tasks_dir = plan_dir / "tasks"
+    print("[orchestrator] Tasks needing attention:")
+    for task_id, task_status in attention_tasks:
+        task_file = _find_task_file(tasks_dir, task_id)
+        task_name = task_file.name if task_file is not None else "task file missing"
+        print(f"  - {task_id}: {task_status.value} ({task_name})")
+        if task_file is not None:
+            failure_path = task_file.with_name(f"{task_file.stem}.failure.md")
+            if failure_path.exists():
+                print(f"    failure: {failure_path.name}")
+    print(f"  {_RECOVERY_HINT}")
+
+
+async def _invoke_agent(
+    agent: Any,
+    prompt: str,
+    options: dict[str, Any],
+    *,
+    agent_role: str,
+    stream: bool,
+    show_reasoning: bool,
+    heartbeat_seconds: float,
+) -> tuple[str, str]:
+    """Invoke the agent and return ``(output_text, trace_content)``."""
+    if stream:
+        try:
+            stream_result = agent.run(prompt, stream=True, options=options)
+        except TypeError:
+            stream_result = None
+        if stream_result is not None and hasattr(stream_result, "__aiter__"):
+            return await _invoke_streaming(
+                stream_result,
+                agent_role=agent_role,
+                show_reasoning=show_reasoning,
+            )
+        # stream_result is a coroutine (unsupported SDK) or None — close it and fall back.
+        if hasattr(stream_result, "close"):
+            stream_result.close()
+        logger.warning("Streaming unavailable; falling back to blocking run.")
+        print(f"[agent:{agent_role}] streaming unavailable; using blocking mode.", flush=True)
+    return await _invoke_blocking(
+        agent, prompt, options, agent_role=agent_role, heartbeat_seconds=heartbeat_seconds
+    )
+
+
+def _print_reasoning_block(agent_role: str, reasoning_chunks: list[str]) -> None:
+    """Print buffered reasoning as a single readable terminal section."""
+    bar = "\u2500" * 60
+    print(f"\n[agent:{agent_role}] \u2500\u2500 reasoning {bar}", flush=True)
+    print("".join(reasoning_chunks), flush=True)
+    print(f"[agent:{agent_role}] \u2500\u2500 end reasoning {bar}\n", flush=True)
+
+
+async def _invoke_streaming(
+    stream_result: Any,
+    *,
+    agent_role: str,
+    show_reasoning: bool,
+) -> tuple[str, str]:
+    """Consume a ResponseStream, printing chunks live, and return ``(output_text, trace_content)``."""
+    chunks: list[str] = []
+    reasoning_chunks: list[str] = []
+    _response_started = False
+
+    async for update in stream_result:
+        if show_reasoning:
+            for content in getattr(update, "contents", []):
+                if getattr(content, "type", None) == "text_reasoning":
+                    text = getattr(content, "text", None) or ""
+                    if text:
+                        reasoning_chunks.append(text)
+        chunk = getattr(update, "text", None) or ""
+        if chunk:
+            if not _response_started:
+                if show_reasoning and reasoning_chunks:
+                    _print_reasoning_block(agent_role, reasoning_chunks)
+                print(f"[agent:{agent_role}] ", end="", flush=True)
+                _response_started = True
+            print(chunk, end="", flush=True)
+            chunks.append(chunk)
+
+    if show_reasoning and reasoning_chunks and not _response_started:
+        # Reasoning emitted but no response chunks arrived.
+        _print_reasoning_block(agent_role, reasoning_chunks)
+    if _response_started:
+        print()  # trailing newline after response
+
+    if show_reasoning and not reasoning_chunks:
+        print(f"[agent:{agent_role}] (no reasoning content emitted)", flush=True)
+
+    final = await stream_result.get_final_response()
+    output_text: str = final.text if hasattr(final, "text") else str(final)
+
+    trace_content = _build_trace(
+        agent_role=agent_role,
+        chunks=chunks,
+        reasoning_chunks=reasoning_chunks,
+    )
+    return output_text, trace_content
+
+
+async def _invoke_blocking(
+    agent: Any,
+    prompt: str,
+    options: dict[str, Any],
+    *,
+    agent_role: str,
+    heartbeat_seconds: float,
+) -> tuple[str, str]:
+    """Run the agent in blocking mode with a periodic heartbeat printed to stdout."""
+    start = time.monotonic()
+    heartbeat_msgs: list[str] = []
+
+    async def _heartbeat() -> None:
+        while True:
+            await asyncio.sleep(heartbeat_seconds)
+            elapsed = int(time.monotonic() - start)
+            msg = f"[agent:{agent_role}] still running after {elapsed}s..."
+            print(msg, flush=True)
+            heartbeat_msgs.append(msg)
+
+    heartbeat_task = asyncio.create_task(_heartbeat())
+    try:
+        try:
+            result = await agent.run(prompt, options=options)
+        except TypeError:
+            logger.warning("Agent.run() does not accept 'options' keyword; retrying without it.")
+            result = await agent.run(prompt)
+        output_text: str = result.text if hasattr(result, "text") else str(result)
+    finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+
+    trace_content = _build_trace(agent_role=agent_role, heartbeat_msgs=heartbeat_msgs)
+    return output_text, trace_content
+
+
+def _build_trace(
+    *,
+    agent_role: str,
+    chunks: list[str] | None = None,
+    reasoning_chunks: list[str] | None = None,
+    heartbeat_msgs: list[str] | None = None,
+) -> str:
+    """Build the content for a .trace.md artifact."""
+    parts: list[str] = [f"# Run Trace\n\n**Agent:** {agent_role}\n"]
+    if chunks:
+        parts.append("\n## Response\n\n")
+        parts.append("".join(chunks))
+        parts.append("\n")
+    if reasoning_chunks:
+        parts.append("\n## Reasoning\n\n")
+        parts.append("".join(reasoning_chunks))
+        parts.append("\n")
+    if heartbeat_msgs:
+        parts.append("\n## Heartbeat\n\n")
+        parts.extend(f"- {m}\n" for m in heartbeat_msgs)
+    return "".join(parts)
