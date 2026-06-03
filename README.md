@@ -1,6 +1,6 @@
 # Local Delegation Harness
 
-This directory is a staged export candidate for the shareable harness. It keeps the runtime, vault knowledge base, and assistant workflow assets while excluding in-progress dogfood plan contents, private tests, Aspire wiring, and sidecar integrations.
+A file-based cloud/local agent workflow for using frontier models where reasoning matters and local models where volume matters.
 
 ## What Is Included
 
