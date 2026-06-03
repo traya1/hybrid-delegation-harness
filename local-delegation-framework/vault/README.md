@@ -112,7 +112,7 @@ The project is organized around two different kinds of markdown content:
 
 In the workflow described by the project PRD, frontier models create plans and task files under `plans/`, and those task files link back to notes in this vault using Obsidian wiki-links. The orchestrator is intended to resolve those links into inline context before dispatching work to local agents.
 
-For plan layout and operator workflow, see [../plans/README.md](../plans/README.md) and [../../docs/OPERATIONS.md](../../docs/OPERATIONS.md).
+For setup and operator workflow, see [../../README.md](../../README.md). For plan layout, see [../plans/README.md](../plans/README.md).
 
 ## What Belongs Here
 
@@ -228,7 +228,7 @@ Changing this pattern should be treated as an architecture change, not a local f
 
 ## Setup And Workflow Pointers
 
-- For repo setup and CLI usage, see [../../README.md](../../README.md) and [../../docs/OPERATIONS.md](../../docs/OPERATIONS.md).
+- For repo setup, CLI usage, and the current operator workflow, see [../../README.md](../../README.md).
 - For the expected plan layout, task frontmatter, and generated task artifacts, see [../plans/README.md](../plans/README.md).
 - Open `local-delegation-framework/` as the Obsidian vault root so `vault/` and `plans/` remain siblings.
 

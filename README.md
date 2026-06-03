@@ -28,14 +28,22 @@ This directory is a staged export candidate for the shareable harness. It keeps 
 ## Quick Start
 
 1. Create and activate a virtual environment.
-2. Install dependencies with `python -m pip install --pre -r requirements.txt`.
-3. Update [config.yaml](config.yaml) with your chosen local Ollama model names.
-4. If you use Obsidian, open `local-delegation-framework/` as the vault root.
-5. Create a new plan under `local-delegation-framework/plans/<plan-id>/` using [local-delegation-framework/plans/README.md](local-delegation-framework/plans/README.md).
-6. Run `python -m orchestration --plan-id <plan-id>` from the repo root.
+1. Install dependencies with `python -m pip install --pre -r requirements.txt`.
+1. Update [config.yaml](config.yaml) with your chosen local Ollama model names.
+1. Use Obsidian and open `local-delegation-framework/` as the vault root.
+1. Create a new plan under `local-delegation-framework/plans/<plan-id>/` using [local-delegation-framework/plans/README.md](local-delegation-framework/plans/README.md).
+1. Use Plan mode in your preferred expereince to plan the contents of the first task.
+1. Use /create-new-task skill to convert the plan into a formatted `XXX-task.md` file.
+1. Run `python -m orchestration --plan-id <plan-id-folder>` from the repo root.
+
+> [!NOTE]
+> Plan.md just a PRD. This will be updated in a future update to reduce confusion.
+
+Post execution, the `/review-dogfood` skill can be used to start a review of the output.
+
+> [!IMPORTANT]
+> Current output files are in markdown where code is placed within fenced code blocks.
 
 ## Docs
 
-- [docs/OPERATIONS.md](docs/OPERATIONS.md) explains the authoring and execution workflow.
-- [docs/MIGRATION.md](docs/MIGRATION.md) explains what this staged export contains and how to promote it into a fresh repo.
 - [local-delegation-framework/vault/README.md](local-delegation-framework/vault/README.md) explains how the reusable Obsidian knowledge base fits the harness.
