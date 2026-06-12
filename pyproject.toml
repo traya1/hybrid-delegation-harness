@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-delegation-harness"
+version = "0.1.0"
+description = "Hybrid Delegation Harness — file-contract agent orchestration on the Microsoft Agent Framework stack"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+# Loose runtime dependencies only; exact pins live in requirements.txt per
+# the package-pinning policy (local-delegation-framework/vault/package-pinning.md).
+dependencies = [
+    "agent-framework",
+    "agent-framework-ollama",
+    "agent-framework-devui",
+    "pydantic",
+    "python-frontmatter",
+    "python-dotenv",
+    "PyYAML",
+    "opentelemetry-exporter-otlp-proto-grpc",
+]
+
+[project.scripts]
+harness = "orchestration.cli:main"
+
+[tool.setuptools]
+packages = ["orchestration", "orchestration.agents"]

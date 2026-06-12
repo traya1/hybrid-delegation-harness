@@ -18,7 +18,7 @@ A file-based orchestration system that coordinates frontier AI models (GitHub Co
 | Orchestration framework | Microsoft Agent Framework |
 | Language | Python 3.13 |
 | Local LLM runtime | Ollama |
-| Default local model | Team-selected Ollama model (configurable per agent role) |
+| Default local model | Qwen3:8B (configurable per agent role) |
 | Frontier models | GitHub Copilot / Claude Code (in VS Code) |
 | Knowledge base | Obsidian vault |
 | Version control | Git, trunk-based with short-lived feature branches |
@@ -68,7 +68,7 @@ The developer triggers review in the IDE. The frontier model:
 ## Directory Structure
 
 ```
-local-delegation-framework/
+orchestration/
 ├── plans/
 │   └── {plan-id}/
 │       ├── plan.md                  # High-level architecture from frontier
@@ -79,22 +79,13 @@ local-delegation-framework/
 │       │   ├── 002-api-routes.feedback.md
 │       │   └── ...
 │       └── status.json              # Machine-readable state tracker
-└── vault/                           # Reusable reference notes
-
-orchestration/
-├── __main__.py                      # CLI entry point
-├── orchestrator.py                  # Task dispatch and execution loop
-├── context_resolver.py              # Wiki-link resolution + token budgeting
-├── task_io.py                       # Task/status file I/O
-├── models.py                        # Pydantic task/feedback/status models
-├── config.py                        # Config loading and path resolution
 ├── agents/
+│   ├── orchestrator.py              # Entry point, task dispatch
 │   ├── dev_agent.py                 # Software development agent
 │   ├── ux_agent.py                  # UX/UI agent
-│   └── review_agent.py              # Packages diffs for frontier review
-└── prompts/
-  ├── dev.md
-  └── ux.md
+│   ├── review_agent.py              # Packages diffs for frontier review
+│   └── context_resolver.py          # Wiki-link resolution + token budgeting
+└── config.yaml                      # Model mappings, agent configs, budgets
 ```
 
 ---
@@ -220,20 +211,20 @@ Starting budget: **4,000 tokens** of usable context for agent input. Adjust empi
 
 ```yaml
 orchestration:
-  vault_path: local-delegation-framework/vault
-  plans_dir: local-delegation-framework/plans
+  vault_path: ~/obsidian-vault
+  plans_dir: orchestration/plans
   max_retries: 3
   default_token_budget: 75000
 
 agents:
   dev:
-    model: <set-your-dev-ollama-model>
+    model: qwen3.5:9bs
     temperature: 0.3
-    system_prompt_path: orchestration/prompts/dev.md
+    system_prompt_path: agents/prompts/dev.md
   ux:
-    model: <set-your-ux-ollama-model>
+    model: qwen3.5:27b
     temperature: 0.5
-    system_prompt_path: orchestration/prompts/ux.md
+    system_prompt_path: agents/prompts/ux.md
 
 git:
   auto_branch: true

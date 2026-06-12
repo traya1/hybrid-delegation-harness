@@ -34,12 +34,12 @@ In this repository, an endpoint is a stable handoff boundary between producers a
 | Endpoint | Producer | Consumer | Contract Surface |
 | --- | --- | --- | --- |
 | Task file | Frontier planning workflow | Orchestrator and local agent | Markdown body plus task frontmatter defined in [[data-model#task-frontmatter-mapping]] |
-| Feedback file | Frontier review workflow | Orchestrator and next execution attempt | Markdown body plus feedback frontmatter defined in [[data-model#review-and-feedback-model]] |
+| Feedback file | Review gate (`--verdict` resume) | Orchestrator and next execution attempt | Markdown body plus feedback frontmatter defined in [[data-model#review-and-feedback-model]] |
 | `status.json` | Orchestrator | Orchestrator and human operator | Machine-readable plan state matching `PlanStatus` in [[data-model]] |
 | Vault note | Human author | Task author, context resolver, and future persistence layer | Stable note name, stable heading anchors, reusable markdown content |
 | Context resolver | Orchestrator | Local agent runtime | `task_path`, `vault_path`, `token_budget` in; resolved prompt and resolution report out |
 | Agent dispatch | Orchestrator | Specialized local agent | Task metadata, resolved context, role config, and retry budget in; scoped workspace changes or execution failure out |
-| Review package | Orchestrator | Frontier review workflow | Original task, scoped diff, acceptance criteria, and latest feedback context bundled for review |
+| Review gate | Workflow run (`ctx.request_info`, request id `review:<task-id>`) | Frontier review workflow / human operator | Pause at `review` status with a checkpoint under `<plan_dir>/.checkpoints/`; resume via `python -m orchestration --plan-id <id> --task-id <NNN> --verdict pass\|revise\|fail`. Checkpoints are disposable recovery state — the files stay canonical, and a verdict applies file-direct when no checkpoint exists. |
 
 ## Foundation-Stage Vault Layout
 
@@ -66,6 +66,7 @@ Task frontmatter must preserve these keys exactly:
 - `depends_on`
 - `files_touched`
 - `new_files_allowed`
+- `validated_refs`
 
 Normative rules:
 
@@ -74,6 +75,7 @@ Normative rules:
 - `agent` must match a configured role in `config.yaml`.
 - `files_touched` must list repo-relative file paths.
 - `new_files_allowed` must list repo-relative directory paths where new files may be created.
+- `validated_refs` must be a non-empty list of citation strings in the form `<source-id>: <locator> — <claim> (accessed YYYY-MM-DD)`; see the validation skill (`.agents/skills/validation/SKILL.md`). A matching non-empty `NNN-<task>.validation.md` sibling artifact is required alongside it — the orchestrator's `validation_gate` preflight stage refuses dispatch and writes a `.failure.md` artifact when either surface is missing or malformed.
 - Repo-relative paths should use forward slashes so the same value round-trips across markdown, Python models, and future records without OS-specific rewriting.
 
 ### Feedback Metadata
@@ -97,6 +99,16 @@ Normative rules:
 - `plan_id` is the stable identifier for the plan.
 - `tasks` is a mapping of task ID to task status using the same lowercase enum literals defined above.
 
+### Toolset Registry
+
+Implemented in `orchestration/toolsets.py` (WS3). Agent identities reference named toolsets declared under the top-level `toolsets:` mapping in `config.yaml`; the agent's `toolset` key selects one. Composition is config-only — code changes are never required to add or remove a tool from an identity.
+
+- `approval_policy` must be one of `auto_approve`, `deny`, or `interactive`. `interactive` degrades to `deny` outside DevUI (`ORCHESTRATOR_MODE != devui`), and destructive shell patterns (`rm`, `git push`, `--force`, …) are refused under every policy.
+- `buckets` lists capability buckets: `files`, `git`, `shell`, `vault` are implemented locally; `web` and `db` are declared placeholders that resolve to no tools.
+- `mcp_servers` entries (`name`, `url`, `enabled`) attach additional MCP endpoints.
+- Every resolved toolset implicitly includes the mandatory validation MCPs (Microsoft Learn, Context7) so unattended agents can satisfy the validate-before-execute policy; they cannot be configured out.
+- `type: foundry_toolbox` is reserved for the future Foundry Toolbox hop and is rejected until supported.
+
 ### Task Status IO
 
 Implemented today in `orchestration/task_io.py`.
@@ -107,7 +119,7 @@ Task selection is deterministic:
 
 - task IDs registered in `status.json` are considered in sorted order
 - only primary task files matching the task ID are executable
-- sibling artifacts with `.failure.md`, `.feedback.md`, `.output.md`, `.resolved.md`, or `.trace.md` suffixes are ignored during primary task discovery; see [[data-model#task-artifacts]]
+- sibling artifacts with `.failure.md`, `.feedback.md`, `.output.md`, `.resolved.md`, `.trace.md`, or `.validation.md` suffixes are ignored during primary task discovery; see [[data-model#task-artifacts]]
 - each orchestrator invocation selects at most one eligible pending task
 
 The task file frontmatter and `status.json` are both persisted during transitions. The orchestrator writes task frontmatter first, then `status.json`, so any partial-write drift can be reconciled on the next run.
@@ -380,3 +392,7 @@ This note intentionally leaves the following out of scope:
 - Model definitions: `orchestration/models.py`
 - Git operations seam: `orchestration/git_ops.py`
 - Current configuration: `config.yaml`
+
+## Referenced By
+
+- [[sample-001/tasks/001-propose-task-io-note]] — smoke-test task that links the context-resolution-contract section of this note

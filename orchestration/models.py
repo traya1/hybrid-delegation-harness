@@ -31,6 +31,12 @@ class Task(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     files_touched: list[str] = Field(default_factory=list)
     new_files_allowed: list[str] = Field(default_factory=list)
+    # Validate-before-execute evidence citations (see AGENTS.md and the
+    # validation skill).  Normative shape: non-empty list of non-empty
+    # citation strings.  Typed ``Any`` deliberately so malformed frontmatter
+    # still loads and the orchestrator's dispatch gate can refuse it with a
+    # durable .failure.md artifact instead of crashing at parse time.
+    validated_refs: Any = Field(default_factory=list)
     body: str = Field(default="", exclude=True)
 
     @field_validator("depends_on", mode="before")

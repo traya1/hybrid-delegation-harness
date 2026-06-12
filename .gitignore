@@ -176,3 +176,17 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Aspire AppHost build artifacts
+apphost/bin/
+apphost/obj/
+
+# Obsidian workspace (user-specific)
+local-delegation-framework/.obsidian/workspace.json
+*.lscache
+
+# Workflow checkpoints: runtime recovery state only — status.json/frontmatter
+# are canonical (ADR-002). Always safe to delete.
+local-delegation-framework/plans/**/.checkpoints/
+
+tmp_*

@@ -7,7 +7,7 @@ description: Review dogfooded task output for a single plan, scope-locked to tha
 
 You are reviewing **dogfooded output**, not the harness source.
 
-The plan id is passed as the skill argument (e.g. `/review-dogfood my-plan-001`).
+The plan id is passed as the skill argument (e.g. `/review-dogfood manual-smoke-001`).
 - If an argument was provided, treat it as `<planId>`.
 - If NO argument was provided, ask the user for the plan id and STOP. Do not read anything yet.
 
@@ -34,6 +34,8 @@ move, or create files in the plan directory.
 - `local-delegation-framework/plans/<planId>/ADR/**`
 - `local-delegation-framework/plans/<planId>/general-docs/**`
 - `local-delegation-framework/plans/<planId>/status.json`
+- the plan's target project directory at the repo root (the sample app the plan's
+  tasks write to), if the plan declares one
 ## Hard boundary — do NOT open or reason about
 - `orchestration/**`
 - `tests/**`

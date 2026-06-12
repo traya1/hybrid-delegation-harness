@@ -4,17 +4,46 @@ orchestration:
   max_retries: 3
   default_token_budget: 75000
 
+# Identity→toolset registry (WS3). Every toolset implicitly includes the
+# mandatory validation MCPs (Microsoft Learn + Context7) so agents can
+# satisfy the validate-before-execute policy in unattended runs.
+# approval_policy: auto_approve | deny | interactive
+#   - interactive degrades to deny outside DevUI (ORCHESTRATOR_MODE != devui)
+#   - destructive shell patterns (rm, push, --force, ...) are always refused
+# A toolset may later declare `type: foundry_toolbox` (reserved).
+toolsets:
+  local-dev:
+    approval_policy: auto_approve
+    buckets: [files, git, shell, vault, web, db]
+    mcp_servers:
+      - name: gitlab
+        url: http://localhost:8009/mcp
+        enabled: false
+  local-readonly:
+    approval_policy: deny
+    buckets: [files, vault]
+
 agents:
   dev:
-    model: "<set-your-dev-ollama-model>"
+    model: qwen3.6:latest
     temperature: 0.3
     system_prompt_path: orchestration/prompts/dev.md
+    toolset: local-dev
   ux:
-    model: "<set-your-ux-ollama-model>"
+    model: qwen3.5:27b
     temperature: 0.5
     system_prompt_path: orchestration/prompts/ux.md
+    toolset: local-readonly
 
 git:
   auto_branch: true
   branch_prefix: "task/"
   commit_prefix: "feat"
+
+# Per-run acceptance scoring (WS6). The judge is any OpenAI-compatible
+# endpoint — Ollama /v1 locally by default; point base_url at Azure OpenAI
+# to use the supported cloud fallback.
+eval:
+  judge:
+    base_url: http://localhost:11434/v1
+    model: qwen3.6:latest

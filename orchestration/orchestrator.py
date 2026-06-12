@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from orchestration.agent_registry import build_agent
 from orchestration.config import get_agent_config, get_orchestration_config
 from orchestration.context_resolver import ResolutionError, resolve_task_context
 from orchestration.models import PlanStatus, Task, TaskStatus
 from orchestration.task_io import (
     _find_task_file,
     load_status,
+    load_task,
     next_pending,
     reconcile_plan_status,
     save_status,
@@ -28,12 +30,6 @@ _RECOVERY_HINT = (
     "then reset the task to pending in both frontmatter and status.json only "
     "if safe to retry."
 )
-
-# Maps agent role names from task frontmatter to their factory functions.
-def _agent_factories() -> dict[str, Any]:
-    from orchestration.agents.dev_agent import create_dev_agent
-    from orchestration.agents.ux_agent import create_ux_agent
-    return {"dev": create_dev_agent, "ux": create_ux_agent}
 
 
 async def run(
@@ -49,11 +45,13 @@ async def run(
     One task per invocation.  The execution path is:
     1. Load status.json and locate the plan directory.
     2. Pick the first eligible pending task (dependencies satisfied).
-    3. Transition task to ``in_progress``; persist both status surfaces.
-    4. Resolve wiki-links in the task body.
-    5. Dispatch to the configured Ollama agent.
-    6. Write resolved context and agent output as sibling artifacts.
-    7. Transition task to ``review``; persist both status surfaces.
+    3. Enforce the validation-first dispatch gate (validated_refs +
+       .validation.md evidence) and the agent preflight.
+    4. Transition task to ``in_progress``; persist both status surfaces.
+    5. Resolve wiki-links in the task body.
+    6. Dispatch to the configured Ollama agent.
+    7. Write resolved context and agent output as sibling artifacts.
+    8. Transition task to ``review``; persist both status surfaces.
 
     If setup or execution fails after the task is selected, a ``.failure.md``
     sibling artifact is written and the task is moved to ``blocked`` so a
@@ -90,11 +88,25 @@ async def run(
             f"No task file found for task_id '{task.id}' in {tasks_dir}"
         )
 
+    # --- Validation-first dispatch gate (WS0) -------------------------------
+    # Presence + shape check only; semantic quality is reviewed by humans.
+    try:
+        _validate_task_evidence(task, task_file)
+    except Exception as exc:
+        failure_path = _block_task_with_failure(
+            task,
+            status,
+            task_file,
+            stage="validation_gate",
+            exc=exc,
+        )
+        _print_failure_summary(task.id, "validation_gate", exc, failure_path)
+        return
+
     # --- Preflight agent configuration before claiming the task ------------
     agent_role = task.agent
-    factories = _agent_factories()
     try:
-        agent_config = _validate_agent_setup(config, agent_role, factories)
+        agent_config = _validate_agent_setup(config, agent_role)
     except Exception as exc:
         failure_path = _block_task_with_failure(
             task,
@@ -135,7 +147,8 @@ async def run(
             )
 
         stage = "agent_setup"
-        agent = await factories[agent_role](agent_config)
+        # Shared helper handles factory lookup + config resolution
+        agent = await build_agent(config, agent_role)
         temperature = float(agent_config.get("temperature", 0.3))
         run_options: dict[str, Any] = {"temperature": temperature}
         if show_reasoning:
@@ -204,12 +217,66 @@ async def run(
         _print_failure_summary(task.id, stage, exc, failure_path)
 
 
+def _validate_task_evidence(task: Task, task_file: Path) -> Path:
+    """Enforce the validation-first dispatch gate (presence + shape only).
+
+    Dispatch requires both evidence surfaces defined by the validation skill
+    (.agents/skills/validation/SKILL.md):
+
+    1. frontmatter ``validated_refs`` — a non-empty list of non-empty strings
+    2. a non-empty sibling ``<task-stem>.validation.md`` artifact
+
+    Returns the evidence artifact path on success.  Raises ``ValueError``
+    listing every problem found.  The gate deliberately does not judge the
+    semantic quality of the evidence — that is the reviewer's job — so
+    unattended runs never stall on subjective checks.
+    """
+    problems: list[str] = []
+
+    refs = task.validated_refs
+    if refs is None or refs == []:
+        problems.append("frontmatter 'validated_refs' is missing or empty")
+    elif not isinstance(refs, list):
+        problems.append(
+            "frontmatter 'validated_refs' must be a list of citation strings, "
+            f"got {type(refs).__name__}"
+        )
+    elif not all(isinstance(item, str) and item.strip() for item in refs):
+        problems.append(
+            "frontmatter 'validated_refs' entries must all be non-empty strings"
+        )
+
+    evidence_path = task_file.with_name(f"{task_file.stem}.validation.md")
+    if not evidence_path.is_file():
+        problems.append(
+            f"validation evidence artifact missing: {evidence_path.name}"
+        )
+    elif not evidence_path.read_text(encoding="utf-8").strip():
+        problems.append(
+            f"validation evidence artifact is empty: {evidence_path.name}"
+        )
+
+    if problems:
+        details = "\n".join(f"- {problem}" for problem in problems)
+        raise ValueError(
+            f"Task {task.id} failed the validation-first dispatch gate:\n"
+            f"{details}\n"
+            "Record evidence per the validation skill "
+            "(.agents/skills/validation/SKILL.md): cite sources with access "
+            "dates in 'validated_refs' and write the sibling .validation.md "
+            "artifact, then reset the task to pending."
+        )
+    return evidence_path
+
+
 def _validate_agent_setup(
     config: Mapping[str, Any],
     agent_role: str,
-    factories: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Return agent config after checking local setup errors we can diagnose."""
+    from orchestration.agent_registry import agent_factories
+    
+    factories = agent_factories()
     if agent_role not in factories:
         raise ValueError(f"Unknown agent role '{agent_role}'")
 
@@ -303,10 +370,57 @@ def _print_no_pending_diagnostics(
     plan_dir: Path,
     status: PlanStatus,
 ) -> None:
-    """Print no-pending status plus stuck-task hints when relevant."""
+    """Print no-pending status plus the reasons work is stalled.
+
+    Beyond outright failures, the common case is a pending task whose
+    dependency has not reached ``done`` (e.g. it is still in review):
+    ``next_pending`` correctly withholds it, which can look like an empty
+    plan. Spell out the blocking chain so the operator knows what to act on.
+    """
     print(f"No pending tasks in plan '{plan_id}'.")
 
-    attention_statuses = {TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS}
+    tasks_dir = plan_dir / "tasks"
+    done_ids = {
+        task_id
+        for task_id, task_status in status.tasks.items()
+        if task_status == TaskStatus.DONE
+    }
+
+    # Pending tasks withheld because a dependency has not reached ``done``.
+    gated: list[tuple[str, list[str]]] = []
+    for task_id in sorted(
+        tid for tid, st in status.tasks.items() if st == TaskStatus.PENDING
+    ):
+        path = _find_task_file(tasks_dir, task_id)
+        if path is None:
+            continue
+        task = load_task(path, status_override=TaskStatus.PENDING)
+        unmet = [dep for dep in task.depends_on if dep not in done_ids]
+        if unmet:
+            gated.append((task_id, unmet))
+
+    if gated:
+        print("[orchestrator] Pending tasks waiting on unfinished dependencies:")
+        for task_id, unmet in gated:
+            deps = ", ".join(
+                f"{dep} ({status.tasks[dep].value})"
+                if dep in status.tasks
+                else f"{dep} (not in status.json)"
+                for dep in unmet
+            )
+            print(f"  - {task_id}: blocked by {deps}")
+        print(
+            "  Advance the blocking dependency (e.g. complete its review) to "
+            "release these tasks."
+        )
+
+    # Tasks parked in a state that needs a human: failures, in-flight crashes,
+    # or a review awaiting a verdict.
+    attention_statuses = {
+        TaskStatus.BLOCKED,
+        TaskStatus.IN_PROGRESS,
+        TaskStatus.REVIEW,
+    }
     attention_tasks = [
         (task_id, task_status)
         for task_id, task_status in sorted(status.tasks.items())
@@ -315,7 +429,6 @@ def _print_no_pending_diagnostics(
     if not attention_tasks:
         return
 
-    tasks_dir = plan_dir / "tasks"
     print("[orchestrator] Tasks needing attention:")
     for task_id, task_status in attention_tasks:
         task_file = _find_task_file(tasks_dir, task_id)
@@ -325,7 +438,16 @@ def _print_no_pending_diagnostics(
             failure_path = task_file.with_name(f"{task_file.stem}.failure.md")
             if failure_path.exists():
                 print(f"    failure: {failure_path.name}")
-    print(f"  {_RECOVERY_HINT}")
+
+    # The recovery hint is about retrying failed/crashed work; it does not
+    # apply to a task that is merely awaiting a review verdict.
+    if any(st in (TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS) for _, st in attention_tasks):
+        print(f"  {_RECOVERY_HINT}")
+    if any(st == TaskStatus.REVIEW for _, st in attention_tasks):
+        print(
+            "  Tasks in review need a verdict to advance: "
+            "harness run --plan-id <plan> --task-id <id> --verdict pass|revise|fail"
+        )
 
 
 async def _invoke_agent(

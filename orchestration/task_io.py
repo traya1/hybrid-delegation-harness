@@ -29,11 +29,13 @@ _STATUS_PRECEDENCE: dict[TaskStatus, int] = {
 
 # Filename patterns that are siblings of a task but are not task files.
 _ARTIFACT_SUFFIXES = (
+    ".eval.md",
     ".failure.md",
     ".feedback.md",
     ".output.md",
     ".resolved.md",
     ".trace.md",
+    ".validation.md",
 )
 
 

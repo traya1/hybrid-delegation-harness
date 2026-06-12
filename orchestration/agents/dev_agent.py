@@ -25,7 +25,10 @@ def _load_prompt_instructions(resolved_prompt_path: Path) -> str:
     return resolved_prompt_path.read_text(encoding="utf-8")
 
 
-async def create_dev_agent(agent_config: Mapping[str, Any]) -> object:
+async def create_dev_agent(
+    agent_config: Mapping[str, Any],
+    tools: list[Any] | None = None,
+) -> object:
     """Create a dev agent backed by a local Ollama model.
 
     ``agent_config`` is the resolved config dict for the ``dev`` role,
@@ -33,6 +36,9 @@ async def create_dev_agent(agent_config: Mapping[str, Any]) -> object:
     By the time this factory is called, ``system_prompt_path`` is already an
     absolute path — path resolution relative to config.yaml is handled
     upstream by ``orchestration.config.load_config()``.
+
+    ``tools`` is the resolved toolset for this identity (WS3 registry);
+    pass-through only — composition is config-driven, not factory-driven.
 
     The file at ``system_prompt_path`` defines the dev agent's identity.
     To change the agent's behaviour, edit that file or update the path in
@@ -48,4 +54,5 @@ async def create_dev_agent(agent_config: Mapping[str, Any]) -> object:
     return client.as_agent(
         name="dev",
         instructions=instructions,
+        tools=tools or None,
     )

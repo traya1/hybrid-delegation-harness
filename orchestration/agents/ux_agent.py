@@ -8,8 +8,14 @@ from typing import Any, Mapping
 from agent_framework.ollama import OllamaChatClient
 
 
-async def create_ux_agent(agent_config: Mapping[str, Any]) -> object:
-    """Create a UX agent backed by a local Ollama model."""
+async def create_ux_agent(
+    agent_config: Mapping[str, Any],
+    tools: list[Any] | None = None,
+) -> object:
+    """Create a UX agent backed by a local Ollama model.
+
+    ``tools`` is the resolved toolset for this identity (WS3 registry).
+    """
     model = str(agent_config["model"])
     prompt_path = Path(str(agent_config["system_prompt_path"]))
     instructions = prompt_path.read_text(encoding="utf-8")
@@ -18,4 +24,5 @@ async def create_ux_agent(agent_config: Mapping[str, Any]) -> object:
     return client.as_agent(
         name="ux",
         instructions=instructions,
+        tools=tools or None,
     )
